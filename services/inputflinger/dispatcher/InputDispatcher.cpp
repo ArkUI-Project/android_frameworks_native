@@ -2025,14 +2025,20 @@ bool InputDispatcher::flushSensor(int deviceId, InputDeviceSensorType sensorType
             << ", sensorType=" << ftl::enum_string(sensorType).c_str();
     { // acquire lock
         std::scoped_lock _l(mLock);
-
-        for (auto it = mInboundQueue.begin(); it != mInboundQueue.end(); it++) {
-            std::shared_ptr<const EventEntry> entry = *it;
-            if (entry->type == EventEntry::Type::SENSOR) {
-                it = mInboundQueue.erase(it);
-                releaseInboundEventLocked(entry);
-            }
-        }
+        std::erase_if(mInboundQueue,
+                      [this, deviceId, sensorType](const std::shared_ptr<const EventEntry>& entry)
+                              REQUIRES(mLock) {
+                                  if (entry->type != EventEntry::Type::SENSOR) {
+                                      return false;
+                                  }
+                                  const auto& sensorEntry = static_cast<const SensorEntry&>(*entry);
+                                  if (sensorEntry.deviceId != deviceId ||
+                                      sensorEntry.sensorType != sensorType) {
+                                      return false;
+                                  }
+                                  releaseInboundEventLocked(entry);
+                                  return true;
+                              });
     }
     return true;
 }
@@ -5483,18 +5489,6 @@ void InputDispatcher::updateWindowHandlesForDisplayLocked(
     std::vector<sp<WindowInfoHandle>> newHandles;
     for (const sp<WindowInfoHandle>& handle : windowInfoHandles) {
         const WindowInfo* info = handle->getInfo();
-        if (mConnectionManager.getConnection(handle->getToken()) == nullptr) {
-            const bool noInputChannel =
-                    info->inputConfig.test(WindowInfo::InputConfig::NO_INPUT_CHANNEL);
-            const bool canReceiveInput =
-                    !info->inputConfig.test(WindowInfo::InputConfig::NOT_TOUCHABLE) ||
-                    !info->inputConfig.test(WindowInfo::InputConfig::NOT_FOCUSABLE);
-            if (canReceiveInput && !noInputChannel) {
-                ALOGV("Window handle %s has no registered input channel",
-                      handle->getName().c_str());
-                continue;
-            }
-        }
 
         if (info->displayId != displayId) {
             ALOGE("Window %s updated by wrong display %s, should belong to display %s",
@@ -7354,7 +7348,6 @@ InputDispatcher::DispatcherTouchState::transferWallpaperTouch(
             toConnection->inputState.mergePointerStateTo(wallpaperConnection->inputState);
             pointerDowns.emplace_back(downTimeInTarget, wallpaperConnection, wallpaperFlags);
         }
-        pointerDowns.emplace_back(downTimeInTarget, wallpaperConnection, wallpaperFlags);
     }
     return {std::move(cancellations), pointerDowns};
 }

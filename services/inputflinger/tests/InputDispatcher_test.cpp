@@ -60,8 +60,11 @@ using android::os::InputEventInjectionSync;
 namespace android::inputdispatcher {
 
 using namespace ftl::flag_operators;
+using android::WithSensorEvent;
+using android::WithSource;
 using testing::AllOf;
 using testing::Not;
+using testing::Optional;
 using testing::Pointee;
 using testing::UnorderedElementsAre;
 
@@ -7314,6 +7317,62 @@ TEST_P(TransferTouchFixture, TransferTouch_MultipleWallpapers) {
                                 EXPECTED_WALLPAPER_FLAGS | MotionFlag::NO_FOCUS_CHANGE);
 }
 
+TEST_P(TransferTouchFixture, TransferTouch_ToWindowWithWallpaperWithoutInputChannel) {
+    std::shared_ptr<FakeApplicationHandle> application = std::make_shared<FakeApplicationHandle>();
+
+    // Create two windows that duplicate touches to wallpaper, and their respective wallpapers.
+    sp<FakeWindowHandle> firstWindow =
+            sp<FakeWindowHandle>::make(application, mDispatcher, "First Window",
+                                       ui::LogicalDisplayId::DEFAULT);
+    firstWindow->setDupTouchToWallpaper(true);
+
+    sp<FakeWindowHandle> secondWindow =
+            sp<FakeWindowHandle>::make(application, mDispatcher, "Second Window",
+                                       ui::LogicalDisplayId::DEFAULT);
+    secondWindow->setDupTouchToWallpaper(true);
+
+    sp<FakeWindowHandle> wallpaper1 =
+            sp<FakeWindowHandle>::make(application, mDispatcher, "Wallpaper1",
+                                       ui::LogicalDisplayId::DEFAULT);
+    wallpaper1->setIsWallpaper(true);
+
+    sp<FakeWindowHandle> wallpaper2 =
+            sp<FakeWindowHandle>::make(application, mDispatcher, "Wallpaper2",
+                                       ui::LogicalDisplayId::DEFAULT);
+    wallpaper2->setIsWallpaper(true);
+    // Release the channel so this wallpaper window is in the hierarchy but has no input connection.
+    wallpaper2->releaseChannel();
+
+    // Add the windows to the dispatcher in top-to-bottom Z-order.
+    mDispatcher->onWindowInfosChanged(
+            {{*firstWindow->getInfo(), *wallpaper1->getInfo(), *secondWindow->getInfo(),
+              *wallpaper2->getInfo()},
+             {},
+             0,
+             0});
+
+    // Send touch DOWN to the first window (duplicated to wallpaper1).
+    mDispatcher->notifyMotion(generateMotionArgs(AMOTION_EVENT_ACTION_DOWN,
+                                                 AINPUT_SOURCE_TOUCHSCREEN,
+                                                 ui::LogicalDisplayId::DEFAULT));
+    firstWindow->consumeMotionDown();
+    secondWindow->assertNoEvents();
+    wallpaper1->consumeMotionDown(ui::LogicalDisplayId::DEFAULT, EXPECTED_WALLPAPER_FLAGS);
+
+    // Transfer touch focus to the second window.
+    // The dispatcher finds wallpaper2 below secondWindow, which has a null connection.
+    // Ensure that wallpaper touch transfer handles the null connection safely without crashing.
+    TransferFunction f = GetParam();
+    const bool success = f(mDispatcher, firstWindow->getToken(), secondWindow->getToken());
+
+    // The first window and wallpaper1 get cancel, and the second window gets down.
+    ASSERT_TRUE(success);
+    firstWindow->consumeMotionCancel();
+    secondWindow->consumeMotionDown(ui::LogicalDisplayId::DEFAULT,
+                                    AMOTION_EVENT_FLAG_NO_FOCUS_CHANGE);
+    wallpaper1->consumeMotionCancel(ui::LogicalDisplayId::DEFAULT, EXPECTED_WALLPAPER_FLAGS);
+}
+
 // For the cases of single pointer touch and two pointers non-split touch, the api's
 // 'transferTouchGesture' and 'transferTouchOnDisplay' are equivalent in behaviour. They only differ
 // for the case where there are multiple pointers split across several windows.
@@ -11880,6 +11939,28 @@ TEST_F(InputDispatcherUntrustedTouchesTest, WindowWithBlockUntrustedOcclusionMod
     mTouchWindow->assertNoEvents();
 }
 
+TEST_F(InputDispatcherUntrustedTouchesTest, WindowWithDeadConnection_BlocksTouch) {
+    const sp<FakeWindowHandle>& w =
+            getOccludingWindow(APP_B_UID, "B", TouchOcclusionMode::BLOCK_UNTRUSTED);
+    w->releaseChannel();
+    mDispatcher->onWindowInfosChanged({{*w->getInfo(), *mTouchWindow->getInfo()}, {}, 0, 0});
+
+    touch();
+
+    mTouchWindow->assertNoEvents();
+}
+
+TEST_F(InputDispatcherUntrustedTouchesTest, WindowWithDeadConnectionAndOpacity_BlocksTouch) {
+    const sp<FakeWindowHandle>& w =
+            getOccludingWindow(APP_B_UID, "B", TouchOcclusionMode::USE_OPACITY, 0.9f);
+    w->releaseChannel();
+    mDispatcher->onWindowInfosChanged({{*w->getInfo(), *mTouchWindow->getInfo()}, {}, 0, 0});
+
+    touch();
+
+    mTouchWindow->assertNoEvents();
+}
+
 TEST_F(InputDispatcherUntrustedTouchesTest,
        WindowWithBlockUntrustedOcclusionModeWithOpacityBelowThreshold_BlocksTouch) {
     const sp<FakeWindowHandle>& w =
@@ -15858,5 +15939,73 @@ INSTANTIATE_TEST_SUITE_P(
         [](const testing::TestParamInfo<InputDispatcherCrossDisplayGestureTestFixtureParam>& p) {
             return std::string{std::get<0>(p.param)};
         });
+
+TEST_F(InputDispatcherTest, FlushSensor_EraseTailElement) {
+    std::shared_ptr<FakeApplicationHandle> application = std::make_shared<FakeApplicationHandle>();
+    sp<FakeWindowHandle> window =
+            sp<FakeWindowHandle>::make(application, mDispatcher, "Test Window",
+                                       ui::LogicalDisplayId::DEFAULT);
+    mDispatcher->setFocusedApplication(ui::LogicalDisplayId::DEFAULT, application);
+    window->setFocusable(true);
+    mDispatcher->onWindowInfosChanged({{*window->getInfo()}, {}, 0, 0});
+    setFocusedWindow(window);
+    window->consumeFocusEvent(true);
+
+    // Freeze dispatch to ensure the events stay in the queue and get processed together when
+    // the 'flushSensor' call is issued.
+    mDispatcher->setInputDispatchMode(/*enabled=*/true, /*frozen=*/true);
+    // Notify key event at head of queue
+    mDispatcher->notifyKey(
+            KeyArgsBuilder(AKEY_EVENT_ACTION_DOWN, AINPUT_SOURCE_KEYBOARD).deviceId(1).build());
+    // Notify sensor event at tail of queue
+    NotifySensorArgs sensorArgs(/*id=*/2, /*eventTime=*/20, /*deviceId=*/1, AINPUT_SOURCE_SENSOR,
+                                InputDeviceSensorType::ACCELEROMETER,
+                                InputDeviceSensorAccuracy::HIGH, /*accuracyChanged=*/false,
+                                /*hwTimestamp=*/20, {1.0f, 2.0f, 3.0f});
+    mDispatcher->notifySensor(sensorArgs);
+    // Erasing the tail sensor element
+    mDispatcher->flushSensor(/*deviceId=*/1, InputDeviceSensorType::ACCELEROMETER);
+    // Now we can unfreeze dispatch so that the dispatcher can process these.
+    mDispatcher->setInputDispatchMode(/*enabled=*/true, /*frozen=*/false);
+
+    // Verify the sensor event was flushed and NOT dispatched to policy
+    std::optional<FakeInputDispatcherPolicy::SensorEvent> sensorEvent =
+            mFakePolicy->getSensorEvent(10ms);
+    ASSERT_THAT(sensorEvent,
+                Not(Optional(
+                        WithSensorEvent(/*deviceId=*/1, InputDeviceSensorType::ACCELEROMETER))));
+    // Verify the key event was preserved and dispatched to the window
+    window->consumeKeyDown(ui::LogicalDisplayId::DEFAULT);
+}
+
+TEST_F(InputDispatcherTest, FlushSensor_OnlyErasesMatchingDeviceIdAndSensorType) {
+    // Freeze dispatch to ensure the events stay in the queue and get processed together when
+    // the 'flushSensor' call is issued.
+    mDispatcher->setInputDispatchMode(/*enabled=*/true, /*frozen=*/true);
+    // Device 1, GYROSCOPE (Different sensorType)
+    NotifySensorArgs args3(/*id=*/3, /*eventTime=*/30, /*deviceId=*/1, AINPUT_SOURCE_SENSOR,
+                           InputDeviceSensorType::GYROSCOPE, InputDeviceSensorAccuracy::HIGH,
+                           /*accuracyChanged=*/false,
+                           /*hwTimestamp=*/30, {1.0f, 2.0f, 3.0f});
+    mDispatcher->notifySensor(args3);
+    mDispatcher->flushSensor(/*deviceId=*/1, InputDeviceSensorType::ACCELEROMETER);
+    // Now we can unfreeze dispatch so that the dispatcher can process these.
+    mDispatcher->setInputDispatchMode(/*enabled=*/true, /*frozen=*/false);
+    std::optional<FakeInputDispatcherPolicy::SensorEvent> sensorEvent =
+            mFakePolicy->getSensorEvent(5s);
+    ASSERT_THAT(sensorEvent, Optional(WithSensorEvent(1, InputDeviceSensorType::GYROSCOPE)));
+
+    mDispatcher->setInputDispatchMode(/*enabled=*/true, /*frozen=*/true);
+    // Device 2, ACCELEROMETER (Different deviceId)
+    NotifySensorArgs args2(/*id=*/2, /*eventTime=*/20, /*deviceId=*/2, AINPUT_SOURCE_SENSOR,
+                           InputDeviceSensorType::ACCELEROMETER, InputDeviceSensorAccuracy::HIGH,
+                           /*accuracyChanged=*/false,
+                           /*hwTimestamp=*/20, {1.0f, 2.0f, 3.0f});
+    mDispatcher->notifySensor(args2);
+    mDispatcher->flushSensor(/*deviceId=*/1, InputDeviceSensorType::ACCELEROMETER);
+    mDispatcher->setInputDispatchMode(/*enabled=*/true, /*frozen=*/false);
+    sensorEvent = mFakePolicy->getSensorEvent(5s);
+    ASSERT_THAT(sensorEvent, Optional(WithSensorEvent(2, InputDeviceSensorType::ACCELEROMETER)));
+}
 
 } // namespace android::inputdispatcher
