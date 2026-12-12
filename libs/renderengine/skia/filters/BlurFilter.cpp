@@ -1,5 +1,6 @@
 /*
  * Copyright 2021 The Android Open Source Project
+ * Copyright 2026 The ArkUI Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -65,12 +66,17 @@ const SkString kEffectSource_BlurFilter_ProgressiveEffect(R"(
         // sampled out to three sigma. Larger radii use Skia's prefiltered Gaussian.
         float inv2s2 = -0.5 / (sigma * sigma);
         float total = 1.0;
-        for (int i = 1; i <= 24; i++) {
-            float d = float(i);
-            float w = exp(d * d * inv2s2);
-            float2 offset = sampleStep * d;
-            color += (child.eval(xy + offset) + child.eval(xy - offset)) * half(w);
-            total += 2.0 * w;
+        // Both child shaders use linear filtering. Sample between adjacent
+        // texels at their weighted center, retaining the full 24-pixel support.
+        for (int i = 0; i < 12; i++) {
+            float d = 2.0 * float(i) + 1.0;
+            float w0 = exp(d * d * inv2s2);
+            float w1 = exp((d + 1.0) * (d + 1.0) * inv2s2);
+            float weight = w0 + w1;
+            // The tail can underflow for small sigma. Never sample at NaN.
+            float2 offset = sampleStep * (d + w1 / max(weight, 1e-20));
+            color += (child.eval(xy + offset) + child.eval(xy - offset)) * half(weight);
+            total += 2.0 * weight;
         }
         return color / half(total);
     }
@@ -170,6 +176,7 @@ void BlurFilter::drawProgressiveBlur(SkiaGpuContext* context, SkCanvas* canvas,
     surface->getCanvas()->drawPaint(paint);
 
     auto horizontal = surface->makeTemporaryImage();
+    if (!horizontal) return;
     builder.child("child") = horizontal->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, sampling);
     builder.uniform("sampleStep") = SkV2{0.f, 1.f};
 
@@ -187,6 +194,7 @@ void BlurFilter::drawProgressiveBlur(SkiaGpuContext* context, SkCanvas* canvas,
         gaussian.setImageFilter(SkImageFilters::Blur(sigmas[i], sigmas[i], SkTileMode::kClamp, nullptr));
         level->getCanvas()->drawImage(input, -workRect.left(), -workRect.top(), sampling, &gaussian);
         auto image = level->makeImageSnapshot();
+        if (!image) return;
         composite.child(names[i]) = image->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, sampling);
     }
     auto matrix = getShaderTransform(canvas, workRect, 1.f, 1.f);
