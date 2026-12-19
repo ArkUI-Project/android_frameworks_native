@@ -157,16 +157,17 @@ const SkString kEffectSource_BlurFilter_ProgressiveCompositeEffect(R"(
 // lighting, neutral-protected vibrancy grading, and micro-noise anti-banding.
 const SkString kEffectSource_BlurFilter_AdvancedGlassEffect(R"(
     uniform shader child;
+    uniform shader sharpChild;
     uniform float2 in_origin;
     uniform float2 in_size;
     uniform float4 in_radii;   // topLeft, topRight, bottomRight, bottomLeft
     uniform float4 in_params;  // intensity, edgeWidth, thickness, ior
 
     const float3 kLumaWeights = float3(0.2126, 0.7152, 0.0722);
-    const float kEdgeAmbient = 0.22;
-    const float kRimBandFraction = 0.33;
-    const float kMaxBevelSlope = 1.7;
-    const float kEdgePow = 2.2;
+    const float kEdgeAmbient = 0.28;
+    const float kRimBandFraction = 0.42;
+    const float kMaxBevelSlope = 1.9;
+    const float kEdgePow = 2.0;
     const float kNoiseCoeff = 0.0045;
 
     float luma(float3 c) {
@@ -266,20 +267,20 @@ const SkString kEffectSource_BlurFilter_AdvancedGlassEffect(R"(
         // Protect near-grey backdrops from acquiring false color cast while enriching real hues.
         float mean = (rgb.r + rgb.g + rgb.b) * 0.33333333;
         float chromaMask = smoothstep(0.02, 0.24, distance(rgb, float3(mean)));
-        float sat = mix(1.0, 1.24, chromaMask * intensity);
+        float sat = mix(1.0, 1.30, chromaMask * intensity);
         float3 graded = mix(float3(l), rgb, sat);
 
         // Adaptive light/dark glass tone response inspired by miuix GlassMaterials.
         float isBright = smoothstep(0.32, 0.68, l);
-        float3 softTarget = mix(float3(0.18), float3(0.92), isBright);
+        float3 softTarget = mix(float3(0.16), float3(0.94), isBright);
         float3 soft = float3(
             softLightChannel(clamp(graded.r, 0.0, 1.0), softTarget.r),
             softLightChannel(clamp(graded.g, 0.0, 1.0), softTarget.g),
             softLightChannel(clamp(graded.b, 0.0, 1.0), softTarget.b));
-        graded = mix(graded, soft, mix(0.22, 0.16, isBright) * intensity);
+        graded = mix(graded, soft, mix(0.26, 0.20, isBright) * intensity);
 
         // Subtle midtone lift on dark regions prevents crushed muddy glass.
-        float shadowLift = (1.0 - smoothstep(0.0, 0.45, l)) * 0.035 * intensity;
+        float shadowLift = (1.0 - smoothstep(0.0, 0.45, l)) * 0.045 * intensity;
         graded += float3(shadowLift);
         return clamp(graded, 0.0, 1.0);
     }
@@ -295,32 +296,49 @@ const SkString kEffectSource_BlurFilter_AdvancedGlassEffect(R"(
             ? float3(0.0, 0.0, 1.0)
             : normalize(float3(gradient * edgeCurveSlope(depth, kEdgePow), 1.0));
 
-        float2 sampleXy = xy;
+        float2 offset = float2(0.0);
         if (!isFlat && intensity > 0.001) {
             float3 bent = refract(float3(0.0, 0.0, -1.0), normal, 1.0 / max(ior, 1.0));
-            float2 offset = bent.xy * thickness * (1.0 - shaped) * intensity;
-            sampleXy = xy + offset;
+            offset = bent.xy * thickness * (1.0 - shaped) * intensity;
         }
-        float3 color = float3(child.eval(sampleXy).rgb);
+        float3 color = float3(child.eval(xy + offset).rgb);
+
+        // Optical bevel clarity: blend subtly dispersed crisp backdrop along the curved glass lip
+        // so edges visibly bend underlying details while keeping the flat interior cleanly blurred.
+        float bevelClarity = pow(clamp(1.0 - shaped, 0.0, 1.0), 1.65) * 0.62 * intensity;
+        if (bevelClarity > 0.005) {
+            float r = sharpChild.eval(xy + offset * 0.93).r;
+            float g = sharpChild.eval(xy + offset).g;
+            float b = sharpChild.eval(xy + offset * 1.07).b;
+            color = mix(color, float3(r, g, b), bevelClarity);
+        }
 
         float rimZ = 1.0 - nmlZ;
         if (rimZ > 0.001 && intensity > 0.001) {
             float3 bounced = reflect(float3(0.0, 0.0, -1.0), normal);
-            float2 reflXy = xy + bounced.xy * (edge * 1.8 * (1.0 - shaped)) * intensity;
+            float2 reflXy = xy + bounced.xy * (edge * 1.9 * (1.0 - shaped)) * intensity;
             float3 mirrored = float3(child.eval(reflXy).rgb);
-            color = mix(color, mirrored, clamp(rimZ * 0.24 * intensity, 0.0, 0.35));
+            color = mix(color, mirrored, clamp(rimZ * 0.30 * intensity, 0.0, 0.42));
         }
 
         color = gradeMaterial(color, intensity);
 
         if (rimZ > 0.001 && intensity > 0.001) {
             float rim = rimLighten(normal, color) * rimZ;
-            color = liftToward(color, rim * 0.45 * intensity);
+            color = liftToward(color, rim * 0.72 * intensity);
+        }
+
+        // Crisp outer Fresnel edge sheen matching miuix glass lip lighting.
+        float fresnel = smoothstep(3.5, 0.0, -d) * intensity;
+        if (fresnel > 0.001) {
+            float dirLight = clamp(dot(normalize(gradient + float2(0.0001)), float2(-0.55, -0.83)), -1.0, 1.0);
+            float lipBoost = mix(0.14, 0.34, dirLight * 0.5 + 0.5) * fresnel;
+            color = liftToward(color, lipBoost);
         }
 
         // Subtle luminous bottom reflection, matching miuix GlassShader's inner bottom lift.
         float bottom = smoothstep(0.0, 1.0, local.y / max(in_size.y, 1.0));
-        color += float3(bottom * bottom * 0.018 * intensity);
+        color += float3(bottom * bottom * 0.032 * intensity);
         return clamp(color, 0.0, 1.0);
     }
 
@@ -359,7 +377,7 @@ const SkString kEffectSource_BlurFilter_AdvancedGlassEffect(R"(
         } else {
             rgb = gradeMaterial(float3(child.eval(xy).rgb), intensity);
             float bottom = smoothstep(0.0, 1.0, local.y / max(in_size.y, 1.0));
-            rgb = clamp(rgb + float3(bottom * bottom * 0.018 * intensity), 0.0, 1.0);
+            rgb = clamp(rgb + float3(bottom * bottom * 0.032 * intensity), 0.0, 1.0);
         }
 
         rgb = applyDither(rgb, xy, intensity);
@@ -400,16 +418,17 @@ const SkString kEffectSource_BlurFilter_AdvancedBackdropEffect(R"(
         float l = dot(rgb, kLumaWeights);
         float mean = (rgb.r + rgb.g + rgb.b) * 0.33333333;
         float chromaMask = smoothstep(0.02, 0.24, distance(rgb, float3(mean)));
-        float sat = mix(1.0, 1.18, chromaMask * eff);
+        float sat = mix(1.0, 1.28, chromaMask * eff);
         rgb = mix(float3(l), rgb, sat);
 
         float isBright = smoothstep(0.32, 0.68, l);
-        float3 softTarget = mix(float3(0.20), float3(0.90), isBright);
+        float3 softTarget = mix(float3(0.16), float3(0.94), isBright);
         float3 soft = float3(
             softLightChannel(clamp(rgb.r, 0.0, 1.0), softTarget.r),
             softLightChannel(clamp(rgb.g, 0.0, 1.0), softTarget.g),
             softLightChannel(clamp(rgb.b, 0.0, 1.0), softTarget.b));
-        rgb = mix(rgb, soft, mix(0.18, 0.14, isBright) * eff);
+        rgb = mix(rgb, soft, mix(0.24, 0.20, isBright) * eff);
+        rgb += float3((1.0 - smoothstep(0.0, 0.45, l)) * 0.030 * eff);
 
         float3 p3 = fract(float3(xy.xyx) * float3(0.1031, 0.1030, 0.0973));
         p3 += dot(p3, p3.yxz + 33.33);
@@ -456,6 +475,10 @@ BlurFilter::BlurFilter(RuntimeEffectManager& effectManager, const float maxCross
 
 float BlurFilter::getMaxCrossFadeRadius() const {
     return mMaxCrossFadeRadius;
+}
+
+bool BlurFilter::isAdvancedMaterialActive() const {
+    return isAdvancedMaterialEnabled();
 }
 
 void BlurFilter::drawProgressiveBlur(SkiaGpuContext* context, SkCanvas* canvas,
@@ -554,8 +577,11 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
     const auto blurShader = blurredImage->makeShader(SkTileMode::kMirror, SkTileMode::kMirror,
                                                      linearSampling, &blurMatrix);
 
-    sk_sp<SkShader> baseShader;
-    if (blurRadius < mMaxCrossFadeRadius) {
+    sk_sp<SkShader> sharpShader;
+    const bool needSharpShader = blurRadius < mMaxCrossFadeRadius ||
+            (isAdvancedMaterialEnabled() && blurRadius > 0 && blurAlpha > 0.f &&
+             !effectRegion.isRect() && mAdvancedGlassEffect && input != nullptr);
+    if (needSharpShader) {
         LOG_ALWAYS_FATAL_IF(!input);
 
         // For sampling Skia's API expects the inverse of what logically seems appropriate. In this
@@ -570,12 +596,15 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
                     blurRect.height() * (1 - zoomScale) / 2.0f);
             inputMatrix.preScale(zoomScale, zoomScale);
         }
+        sharpShader = input->makeShader(SkTileMode::kMirror, SkTileMode::kMirror, linearSampling,
+                                        inputMatrix);
+    }
 
+    sk_sp<SkShader> baseShader;
+    if (blurRadius < mMaxCrossFadeRadius) {
         SkRuntimeShaderBuilder blurBuilder(mMixEffect);
         blurBuilder.child("blurredInput") = blurShader;
-        blurBuilder.child("originalInput") =
-                input->makeShader(SkTileMode::kMirror, SkTileMode::kMirror, linearSampling,
-                                  inputMatrix);
+        blurBuilder.child("originalInput") = sharpShader;
 
         blurBuilder.uniform("mixFactor") = blurRadius / mMaxCrossFadeRadius;
 
@@ -595,15 +624,17 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
             const float bl = effectRegion.radii(SkRRect::kLowerLeft_Corner).fX;
             const float maxCorner = std::max({tl, tr, br, bl});
             const float minDim = std::min(rect.width(), rect.height());
-            const float edgeWidth = std::clamp(std::min(minDim * 0.18f, maxCorner * 0.75f), 6.f, 24.f);
-            const float thickness = edgeWidth * 1.15f;
+            const float edgeWidth = std::clamp(
+                    std::min(minDim * 0.24f, std::max(maxCorner * 0.95f, 18.f)), 14.f, 40.f);
+            const float thickness = edgeWidth * 1.95f;
 
             SkRuntimeShaderBuilder glassBuilder(mAdvancedGlassEffect);
             glassBuilder.child("child") = baseShader;
+            glassBuilder.child("sharpChild") = sharpShader ? sharpShader : baseShader;
             glassBuilder.uniform("in_origin") = SkV2{rect.left(), rect.top()};
             glassBuilder.uniform("in_size") = SkV2{rect.width(), rect.height()};
             glassBuilder.uniform("in_radii") = SkV4{tl, tr, br, bl};
-            glassBuilder.uniform("in_params") = SkV4{intensity, edgeWidth, thickness, 1.45f};
+            glassBuilder.uniform("in_params") = SkV4{intensity, edgeWidth, thickness, 1.52f};
             paint.setShader(glassBuilder.makeShader());
         } else if (mAdvancedBackdropEffect) {
             SkRuntimeShaderBuilder backdropBuilder(mAdvancedBackdropEffect);

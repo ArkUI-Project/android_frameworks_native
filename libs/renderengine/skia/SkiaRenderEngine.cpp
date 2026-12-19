@@ -849,12 +849,18 @@ void SkiaRenderEngine::drawLayersInternal(
             if (!layerHasBlur(layer, ctModifiesAlpha)) {
                 continue;
             }
+            const bool advancedMaterial = mBlurFilter->isAdvancedMaterialActive();
             if (layer.backgroundBlurRadius > 0 &&
-                layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+                (layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius() ||
+                 (advancedMaterial && !layer.geometry.roundedCornersRadii.isEmpty()))) {
                 requiresCompositionLayer = true;
             }
             for (auto region : layer.blurRegions) {
-                if (region.isProgressive() || region.radius() < mBlurFilter->getMaxCrossFadeRadius()) {
+                const bool roundedGlass = advancedMaterial &&
+                        (region.cornerRadiusTL > 0.f || region.cornerRadiusTR > 0.f ||
+                         region.cornerRadiusBL > 0.f || region.cornerRadiusBR > 0.f);
+                if (region.isProgressive() ||
+                    region.radius() < mBlurFilter->getMaxCrossFadeRadius() || roundedGlass) {
                     requiresCompositionLayer = true;
                 }
             }
@@ -972,14 +978,20 @@ void SkiaRenderEngine::drawLayersInternal(
                 // if multiple layers have blur, then we need to take a snapshot now because
                 // only the lowest layer will have blurImage populated earlier
                 if (!blurInput) {
+                    const bool advancedMaterial = mBlurFilter->isAdvancedMaterialActive();
                     bool requiresCrossFadeWithBlurInput = false;
                     if (layer.backgroundBlurRadius > 0 &&
-                        layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+                        (layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius() ||
+                         (advancedMaterial && (!bounds.isRect() || !roundRectClip.isEmpty())))) {
                         requiresCrossFadeWithBlurInput = true;
                     }
                     for (auto region : layer.blurRegions) {
+                        const bool roundedGlass = advancedMaterial &&
+                                (region.cornerRadiusTL > 0.f || region.cornerRadiusTR > 0.f ||
+                                 region.cornerRadiusBL > 0.f || region.cornerRadiusBR > 0.f);
                         if (region.isProgressive() ||
-                            region.radius() < mBlurFilter->getMaxCrossFadeRadius()) {
+                            region.radius() < mBlurFilter->getMaxCrossFadeRadius() ||
+                            roundedGlass) {
                             requiresCrossFadeWithBlurInput = true;
                         }
                     }
