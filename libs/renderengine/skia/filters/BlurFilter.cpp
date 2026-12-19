@@ -385,8 +385,8 @@ const SkString kEffectSource_BlurFilter_AdvancedGlassEffect(R"(
     }
 )");
 
-// Advanced backdrop grading and anti-banding dithering for full-screen rectangular blurs
-// and progressive blur ramps, adapted from miuix-blur and miuix-material (Apache-2.0).
+// Advanced backdrop grading and anti-banding dithering for full-screen rectangular blurs,
+// adapted from miuix-blur and miuix-material (Apache-2.0).
 // Copyright 2026, compose-miuix-ui contributors (Apache-2.0).
 const SkString kEffectSource_BlurFilter_AdvancedBackdropEffect(R"(
     uniform shader child;
@@ -544,17 +544,10 @@ void BlurFilter::drawProgressiveBlur(SkiaGpuContext* context, SkCanvas* canvas,
         composite.child(names[i]) = image->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, sampling);
     }
     auto matrix = getShaderTransform(canvas, workRect, 1.f, 1.f);
-    if (isAdvancedMaterialEnabled() && mAdvancedBackdropEffect) {
-        SkRuntimeShaderBuilder advanced(mAdvancedBackdropEffect);
-        advanced.child("child") = composite.makeShader();
-        advanced.uniform("in_intensity") = std::clamp(static_cast<float>(radius) / 24.f, 0.f, 1.f);
-        advanced.uniform("in_origin") = SkV2{workRect.left(), workRect.top()};
-        advanced.uniform("in_gradient") = gradient;
-        advanced.uniform("in_useGradient") = 1.f;
-        paint.setShader(advanced.makeShader(&matrix));
-    } else {
-        paint.setShader(composite.makeShader(&matrix));
-    }
+    // Keep progressive blur ramps free of opaque-backdrop color grading so the unblurred
+    // leading edge matches live screen luminance and hue seamlessly with no visible seam.
+    paint.setShader(composite.makeShader(&matrix));
+    paint.setDither(true);
     paint.setAlphaf(alpha);
     paint.setBlendMode(alpha == 1.f ? SkBlendMode::kSrc : SkBlendMode::kSrcOver);
     paint.setAntiAlias(!effectRegion.isRect());
