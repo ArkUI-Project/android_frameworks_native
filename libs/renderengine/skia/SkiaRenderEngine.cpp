@@ -1000,7 +1000,9 @@ void SkiaRenderEngine::drawLayersInternal(
 
                     cachedBlurs[layer.backgroundBlurRadius] = blurredImage;
 
-                    mBlurFilter->drawBlurRegion(canvas, bounds, layer.backgroundBlurRadius,
+                    const SkRRect& blurRegion =
+                            bounds.isRect() && !roundRectClip.isEmpty() ? roundRectClip : bounds;
+                    mBlurFilter->drawBlurRegion(canvas, blurRegion, layer.backgroundBlurRadius,
                                                 layer.backgroundBlurScale, 1.0f,
                                                 blurRect, blurredImage, blurInput);
                 }

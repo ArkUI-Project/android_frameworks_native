@@ -30,6 +30,8 @@ Y(0x188a0000__V0_SRGB__true__0x9010000__Shader,             19)
 X(BoxShadowEffect,                                          20)
 X(BlurFilter_ProgressiveEffect,                              21)
 X(BlurFilter_ProgressiveCompositeEffect,                     22)
+X(BlurFilter_AdvancedGlassEffect,                            23)
+X(BlurFilter_AdvancedBackdropEffect,                         24)
 
  // IMPORTANT: Do not change the order of existing effects in this list.
  //

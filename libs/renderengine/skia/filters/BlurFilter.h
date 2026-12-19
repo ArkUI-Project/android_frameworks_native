@@ -75,6 +75,8 @@ private:
     const sk_sp<SkRuntimeEffect> mMixEffect;
     const sk_sp<SkRuntimeEffect> mProgressiveEffect;
     const sk_sp<SkRuntimeEffect> mProgressiveCompositeEffect;
+    const sk_sp<SkRuntimeEffect> mAdvancedGlassEffect;
+    const sk_sp<SkRuntimeEffect> mAdvancedBackdropEffect;
 };
 
 } // namespace skia
