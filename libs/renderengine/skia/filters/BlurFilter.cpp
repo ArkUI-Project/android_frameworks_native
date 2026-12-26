@@ -28,7 +28,10 @@
 #include <SkSurface.h>
 #include <SkTileMode.h>
 #include <common/trace.h>
+#include <include/gpu/ganesh/SkImageGanesh.h>
+#include <include/gpu/graphite/Image.h>
 #include <log/log.h>
+#include <src/core/SkBlurEngine.h>
 
 #include <algorithm>
 #include <atomic>
@@ -101,29 +104,32 @@ const SkString kEffectSource_BlurFilter_MixEffect(R"(
 const SkString kEffectSource_BlurFilter_ProgressiveEffect(R"(
     uniform shader child;
     uniform float2 sampleStep;
-    uniform float2 origin;
     uniform float3 gradient;
     uniform float maxSigma;
 
     half4 main(float2 xy) {
-        float raw = clamp(dot(gradient.xy, xy + origin) + gradient.z, 0.0, 1.0);
+        float raw = clamp(dot(gradient.xy, xy) + gradient.z, 0.0, 1.0);
         float sigma = maxSigma * min(3.0 * raw * raw * (3.0 - 2.0 * raw), 1.0);
         half4 color = child.eval(xy);
         if (sigma < 0.1) return color;
 
-        // The sharp-end kernel is bounded to sigma <= 8, so every source pixel is
-        // sampled out to three sigma. Larger radii use Skia's prefiltered Gaussian.
-        float inv2s2 = -0.5 / (sigma * sigma);
+        // w(n) = q^(n*n). The ratio of successive weights changes by a factor of q^2
+        // each step. Both weights and their bilinear position need just one exp per pixel.
+        float ratio = exp(-0.5 / (sigma * sigma));
+        float stepRatio = ratio * ratio;
+        float even = 1.0;
         float total = 1.0;
-        // Both child shaders use linear filtering. Sample between adjacent
-        // texels at their weighted center, retaining the full 24-pixel support.
+        // Keep the full 24px support at sigma=8. Beyond six sigma the remaining
+        // weights are below half precision's smallest representable positive value.
         for (int i = 0; i < 12; i++) {
             float d = 2.0 * float(i) + 1.0;
-            float w0 = exp(d * d * inv2s2);
-            float w1 = exp((d + 1.0) * (d + 1.0) * inv2s2);
-            float weight = w0 + w1;
-            // The tail can underflow for small sigma. Never sample at NaN.
-            float2 offset = sampleStep * (d + w1 / max(weight, 1e-20));
+            if (d > 6.0 * sigma) break;
+            float odd = even * ratio;
+            ratio *= stepRatio;
+            even = odd * ratio;
+            float weight = odd + even;
+            float2 offset = sampleStep * (d + ratio / (1.0 + ratio));
+            ratio *= stepRatio;
             color += (child.eval(xy + offset) + child.eval(xy - offset)) * half(weight);
             total += 2.0 * weight;
         }
@@ -138,13 +144,16 @@ const SkString kEffectSource_BlurFilter_ProgressiveCompositeEffect(R"(
     uniform shader weak;
     uniform shader medium;
     uniform shader strong;
-    uniform float2 origin;
     uniform float3 gradient;
 
     half4 main(float2 xy) {
-        float raw = clamp(dot(gradient.xy, xy + origin) + gradient.z, 0.0, 1.0);
+        float raw = clamp(dot(gradient.xy, xy) + gradient.z, 0.0, 1.0);
         float p = 3.0 * raw * raw * (3.0 - 2.0 * raw);
-        if (p < 1.0) return mix(sharp.eval(xy), weak.eval(xy), smoothstep(0.75, 1.0, p));
+        if (p < 1.0) {
+            half4 color = sharp.eval(xy);
+            if (p <= 0.75) return color;
+            return mix(color, weak.eval(xy), smoothstep(0.75, 1.0, p));
+        }
         if (p < 2.0) return mix(weak.eval(xy), medium.eval(xy), smoothstep(1.0, 2.0, p));
         return mix(medium.eval(xy), strong.eval(xy), smoothstep(2.0, 3.0, p));
     }
@@ -481,72 +490,139 @@ bool BlurFilter::isAdvancedMaterialActive() const {
     return isAdvancedMaterialEnabled();
 }
 
-void BlurFilter::drawProgressiveBlur(SkiaGpuContext* context, SkCanvas* canvas,
+// Keep Skia's prefiltered Gaussian at its native resolution until the composite.
+// SkImages::MakeWithFilter lets both GPU backends reuse their filter textures.
+static sk_sp<SkShader> makeProgressiveLevel(SkSurface* target, const sk_sp<SkImage>& input,
+                                            float sigma, const SkIRect& work, SkIRect output) {
+    const SkSamplingOptions linear(SkFilterMode::kLinear);
+    auto filter = SkImageFilters::Blur(sigma, sigma, SkTileMode::kClamp, nullptr);
+    SkIRect source = input->bounds();
+    SkMatrix toDevice = SkMatrix::I();
+    if (sigma > SkShaderBlurAlgorithm::kMaxLinearSigma) {
+        // FilterResult::rescale centers its grid on the source subset, including the
+        // kernel's reach. Changing that center shifts the samples on fine patterns.
+        const int reach = SkBlurEngine::SigmaToRadius(sigma);
+        if (!source.intersect(work.makeOutset(reach, reach))) return nullptr;
+        const float scale = SkShaderBlurAlgorithm::kMaxLinearSigma / sigma;
+        const auto center = SkRect::Make(source).center();
+        const auto toLevel =
+                SkMatrix::ScaleTranslate(scale, scale, -center.x() * scale, -center.y() * scale);
+        // Cancel the filter's deferred upscale. Keep a one-texel border for bilerp.
+        output = toLevel.mapRect(SkRect::Make(work)).roundOut().makeOutset(1, 1);
+        if (!toLevel.invert(&toDevice)) return nullptr;
+        filter = SkImageFilters::MatrixTransform(toLevel, linear, std::move(filter));
+    }
+
+    SkIRect subset;
+    SkIPoint offset;
+    const auto apply = [&](auto* backend) {
+        return SkImages::MakeWithFilter(backend, input, filter.get(), source, output, &subset,
+                                        &offset);
+    };
+    auto* recorder = target->recorder();
+    auto image = recorder ? apply(recorder) : apply(target->recordingContext());
+    if (!image) return nullptr;
+    // A pooled texture may be larger than the valid result. Align and clamp to texel centers.
+    toDevice.preTranslate(offset.x() - subset.left(), offset.y() - subset.top());
+    auto shader = SkShaders::CoordClamp(image->makeShader(linear),
+                                        SkRect::Make(subset).makeInset(0.5f, 0.5f));
+    return shader ? shader->makeWithLocalMatrix(toDevice) : nullptr;
+}
+
+void BlurFilter::drawProgressiveBlur(SkSurface* target, SkCanvas* canvas,
                                      const SkRRect& effectRegion, uint32_t radius, float alpha,
                                      const sk_sp<SkImage>& input) {
     SFTRACE_CALL();
     if (!input || radius == 0 || alpha <= 0 || effectRegion.isEmpty()) return;
 
+    const SkMatrix transform = canvas->getTotalMatrix();
     SkMatrix inverse;
-    if (!canvas->getTotalMatrix().invert(&inverse)) return;
+    if (!transform.invert(&inverse)) return;
     const auto& bounds = effectRegion.rect();
-    const float sigma = std::min(radius, 256u) * 0.45f;
-    SkRect workRect = canvas->getTotalMatrix().mapRect(bounds);
-    if (!workRect.intersect(SkRect::Make(canvas->getDeviceClipBounds()))) return;
-    // The intermediate includes the vertical kernel's reach so the final region has no
-    // repeated-edge seam. Its size remains bounded by the actual compositor target.
-    workRect.outset(std::ceil(sigma * 3.f), std::ceil(sigma * 3.f));
-    if (!workRect.intersect(SkRect::MakeIWH(input->width(), input->height()))) return;
-    const SkIRect work = workRect.roundOut();
-    workRect = SkRect::Make(work);
-    const auto info = input->imageInfo().makeWH(work.width(), work.height());
-    auto surface = context->createRenderTarget(info);
-    if (!surface) return;
+    SkRect visible = transform.mapRect(bounds);
+    if (!visible.intersect(SkRect::Make(canvas->getDeviceClipBounds())) ||
+        !visible.intersect(SkRect::Make(input->bounds()))) {
+        return;
+    }
 
-    const SkSamplingOptions sampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
-    SkRuntimeShaderBuilder builder(mProgressiveEffect);
-    builder.uniform("origin") = SkV2{workRect.left(), workRect.top()};
+    // The shader uses p = 3 * smoothstep(0, 1, localY). Inverting it at the three
+    // blend boundaries gives the only rows where each input can contribute.
+    constexpr float kWeakStart = 0.32635182f;          // p = 0.75
+    constexpr float kMediumStart = 0.38696314f;        // p = 1
+    constexpr float kStrongStart = 1.f - kMediumStart; // p = 2
+    auto band = [&](float start, float end) {
+        if (transform.hasPerspective()) return visible.roundOut();
+        SkRect local = bounds;
+        local.fTop += start * bounds.height();
+        local.fBottom = bounds.top() + end * bounds.height();
+        SkRect rect = transform.mapRect(local);
+        // Include the linear sampling footprint and rounding at the blend boundary.
+        rect.outset(1.f, 1.f);
+        return rect.intersect(visible) ? rect.roundOut() : SkIRect::MakeEmpty();
+    };
+
+    // All child shaders use device coordinates, even when their textures have
+    // different origins. Clipping must never renormalize the gradient.
     const SkV3 gradient{inverse.getSkewY() / bounds.height(),
                         inverse.getScaleY() / bounds.height(),
                         (inverse.getTranslateY() - bounds.top()) / bounds.height()};
+    const float sigma = std::min(radius, 256u) * 0.45f;
     const float weakSigma = std::min(sigma * 0.13f, 8.f);
-    builder.uniform("gradient") = gradient;
-    builder.uniform("maxSigma") = weakSigma;
-    builder.uniform("sampleStep") = SkV2{1.f, 0.f};
-    auto sourceMatrix = SkMatrix::Translate(-workRect.left(), -workRect.top());
-    builder.child("child") = input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
-                                               sampling, sourceMatrix);
-    SkPaint paint;
-    paint.setBlendMode(SkBlendMode::kSrc);
-    paint.setShader(builder.makeShader());
-    surface->getCanvas()->drawPaint(paint);
-
-    auto horizontal = surface->makeTemporaryImage();
-    if (!horizontal) return;
-    builder.child("child") = horizontal->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, sampling);
-    builder.uniform("sampleStep") = SkV2{0.f, 1.f};
-
+    const SkSamplingOptions sampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
     SkRuntimeShaderBuilder composite(mProgressiveCompositeEffect);
-    composite.uniform("origin") = SkV2{workRect.left(), workRect.top()};
     composite.uniform("gradient") = gradient;
-    composite.child("sharp") = builder.makeShader();
-    const float sigmas[] = {weakSigma, sigma * 0.4f, sigma};
-    const char* names[] = {"weak", "medium", "strong"};
-    for (int i = 0; i < 3; i++) {
-        auto level = context->createRenderTarget(info);
-        if (!level) return;
-        SkPaint gaussian;
-        gaussian.setBlendMode(SkBlendMode::kSrc);
-        gaussian.setImageFilter(SkImageFilters::Blur(sigmas[i], sigmas[i], SkTileMode::kClamp, nullptr));
-        level->getCanvas()->drawImage(input, -workRect.left(), -workRect.top(), sampling, &gaussian);
-        auto image = level->makeImageSnapshot();
-        if (!image) return;
-        composite.child(names[i]) = image->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, sampling);
+
+    SkIRect sharp = band(0.f, kMediumStart);
+    if (!sharp.isEmpty()) {
+        // Only the vertical pass reads this intermediate. The horizontal pass
+        // samples the full backdrop directly, including pixels outside the clip.
+        // Include the last bilinear pair used by the six-sigma cutoff in SkSL.
+        sharp.outset(0, std::min(24, 2 * SkBlurEngine::SigmaToRadius(weakSigma)));
+        if (!sharp.intersect(input->bounds())) return;
+        auto surface =
+                target->makeSurface(input->imageInfo().makeWH(sharp.width(), sharp.height()));
+        if (!surface) return;
+        SkRuntimeShaderBuilder builder(mProgressiveEffect);
+        builder.uniform("gradient") = gradient;
+        builder.uniform("maxSigma") = weakSigma;
+        builder.uniform("sampleStep") = SkV2{1.f, 0.f};
+        builder.child("child") = input->makeShader(sampling);
+        const auto toSurface = SkMatrix::Translate(-sharp.left(), -sharp.top());
+        SkPaint paint;
+        paint.setBlendMode(SkBlendMode::kSrc);
+        paint.setShader(builder.makeShader(&toSurface));
+        surface->getCanvas()->drawPaint(paint);
+
+        auto horizontal = surface->makeTemporaryImage();
+        if (!horizontal) return;
+        builder.child("child") =
+                horizontal->makeShader(sampling, SkMatrix::Translate(sharp.left(), sharp.top()));
+        builder.uniform("sampleStep") = SkV2{0.f, 1.f};
+        composite.child("sharp") = builder.makeShader();
     }
-    auto matrix = getShaderTransform(canvas, workRect, 1.f, 1.f);
-    // Keep progressive blur ramps free of opaque-backdrop color grading so the unblurred
-    // leading edge matches live screen luminance and hue seamlessly with no visible seam.
-    paint.setShader(composite.makeShader(&matrix));
+
+    // Preserve the original three-sigma extent for downsampled levels. Full-resolution
+    // levels need only their visible band since Skia adds the kernel reach itself.
+    const int pad = SkBlurEngine::SigmaToRadius(sigma);
+    SkIRect work = visible.roundOut().makeOutset(pad, pad);
+    if (!work.intersect(input->bounds())) return;
+    const struct {
+        const char* name;
+        float sigma;
+        SkIRect rect;
+    } levels[] = {{"weak", weakSigma, band(kWeakStart, kStrongStart)},
+                  {"medium", sigma * 0.4f, band(kMediumStart, 1.f)},
+                  {"strong", sigma, band(kStrongStart, 1.f)}};
+    for (const auto& [name, levelSigma, output] : levels) {
+        if (output.isEmpty()) continue;
+        auto shader = makeProgressiveLevel(target, input, levelSigma, work, output);
+        if (!shader) return;
+        composite.child(name) = std::move(shader);
+    }
+
+    // Keep the leading edge free of opaque-backdrop color grading.
+    SkPaint paint;
+    paint.setShader(composite.makeShader(&inverse));
     paint.setDither(true);
     paint.setAlphaf(alpha);
     paint.setBlendMode(alpha == 1.f ? SkBlendMode::kSrc : SkBlendMode::kSrcOver);

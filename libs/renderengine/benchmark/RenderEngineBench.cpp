@@ -27,6 +27,7 @@
 #include <renderengine/RenderEngine.h>
 #include <renderengine/impl/ExternalTexture.h>
 
+#include <algorithm>
 #include <mutex>
 #include <sstream>
 
@@ -221,8 +222,8 @@ void BM_homescreen(benchmark::State& benchState, const RenderEngineCreationArgs&
     benchDrawLayers(*re, layers, benchState, "homescreen");
 }
 
-void BM_homescreen_blur(benchmark::State& benchState,
-                        const RenderEngineCreationArgs& creationArgs) {
+void BM_homescreen_blur(benchmark::State& benchState, const RenderEngineCreationArgs& creationArgs,
+                        bool progressive) {
     auto re = RenderEngine::create(creationArgs);
 
     auto [width, height] = getDisplaySize();
@@ -250,11 +251,20 @@ void BM_homescreen_blur(benchmark::State& benchState,
                     },
             .alpha = half(1.0f),
             .skipContentDraw = true,
-            .backgroundBlurRadius = 60,
     };
-
-    auto layers = std::vector<LayerSettings>{layer, blurLayer};
-    benchDrawLayers(*re, layers, benchState, "homescreen_blurred");
+    if (progressive) {
+        // A bottom panel like the Albums controls at 3x density.
+        const int h = static_cast<int>(height);
+        blurLayer.blurRegions.push_back(BlurRegion{.blurRadius = 168u | BlurRegion::kProgressive,
+                                                   .alpha = 1.f,
+                                                   .top = std::max(0, h - 480),
+                                                   .right = static_cast<int>(width),
+                                                   .bottom = h});
+    } else {
+        blurLayer.backgroundBlurRadius = 60;
+    }
+    benchDrawLayers(*re, {layer, blurLayer}, benchState,
+                    progressive ? "homescreen_progressive" : "homescreen_blurred");
 }
 
 void BM_homescreen_edgeExtension(benchmark::State& benchState,
@@ -351,8 +361,12 @@ void registerBenchmarks() {
                  ftl::enum_range<RenderEngine::BlurAlgorithm>()) {
                 if (blurAlgorithm == RenderEngine::BlurAlgorithm::None) continue;
                 argBuilder.setBlurAlgorithm(blurAlgorithm);
-                REGISTER_BM_IF_VALID(BM_homescreen_blur, argBuilder.build());
+                REGISTER_BM_IF_VALID(BM_homescreen_blur, argBuilder.build(), false);
             }
+            // The progressive path is independent of the uniform blur algorithm.
+            argBuilder.setBlurAlgorithm(RenderEngine::BlurAlgorithm::Kawase);
+            RegisterBenchmarkIfValid(BM_homescreen_blur, "BM_homescreen_progressiveBlur",
+                                     argBuilder.build(), true);
             argBuilder.setBlurAlgorithm(RenderEngine::BlurAlgorithm::None);
 
             // BM_homescreen

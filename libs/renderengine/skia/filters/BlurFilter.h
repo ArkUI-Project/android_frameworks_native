@@ -64,9 +64,8 @@ public:
 
     bool isAdvancedMaterialActive() const;
 
-    void drawProgressiveBlur(SkiaGpuContext* context, SkCanvas* canvas,
-                             const SkRRect& effectRegion, uint32_t radius, float alpha,
-                             const sk_sp<SkImage>& input);
+    void drawProgressiveBlur(SkSurface* target, SkCanvas* canvas, const SkRRect& effectRegion,
+                             uint32_t radius, float alpha, const sk_sp<SkImage>& input);
 
 private:
     // To avoid downscaling artifacts, we interpolate the blurred fbo with the full composited

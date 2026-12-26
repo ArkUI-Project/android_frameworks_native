@@ -244,6 +244,10 @@ static inline std::pair<SkRRect, SkRRect> getBoundsAndClip(
 
 static inline bool layerHasBlur(const android::renderengine::LayerSettings& layer,
                                 bool colorTransformModifiesAlpha) {
+    if (layer.backgroundBlurRadius == 0 && layer.blurRegions.size() == 1) {
+        const auto& region = layer.blurRegions.front();
+        if (region.isProgressive() && (region.radius() == 0 || region.alpha <= 0.f)) return false;
+    }
     if (layer.backgroundBlurRadius > 0 || layer.blurRegions.size()) {
         // return false if the content is opaque and would therefore occlude the blur
         const bool opaqueContent = !layer.source.buffer.buffer || layer.source.buffer.isOpaque;
@@ -742,6 +746,31 @@ static SkRRect getBlurRRect(const BlurRegion& region) {
     return roundedRect;
 }
 
+static bool blurRequiresSnapshot(const LayerSettings& layer, const BlurFilter& filter,
+                                 bool roundedBackground) {
+    // All backdrop reads for a single ramp finish before the composite, which samples
+    // only intermediate textures. Multiple draws must share the original backdrop.
+    if (layer.backgroundBlurRadius == 0 && layer.blurRegions.size() == 1 &&
+        layer.blurRegions.front().isProgressive()) {
+        return false;
+    }
+    const bool advancedMaterial = filter.isAdvancedMaterialActive();
+    const float maxCrossFadeRadius = filter.getMaxCrossFadeRadius();
+    if (layer.backgroundBlurRadius > 0 &&
+        (layer.backgroundBlurRadius < maxCrossFadeRadius ||
+         (advancedMaterial && roundedBackground))) {
+        return true;
+    }
+    for (const auto& region : layer.blurRegions) {
+        if (region.isProgressive()) return true;
+        const bool roundedGlass = advancedMaterial &&
+                (region.cornerRadiusTL > 0.f || region.cornerRadiusTR > 0.f ||
+                 region.cornerRadiusBL > 0.f || region.cornerRadiusBR > 0.f);
+        if (region.radius() < maxCrossFadeRadius || roundedGlass) return true;
+    }
+    return false;
+}
+
 // Arbitrary default margin which should be close enough to zero.
 constexpr float kDefaultMargin = 0.0001f;
 static bool equalsWithinMargin(float expected, float value, float margin = kDefaultMargin) {
@@ -843,28 +872,13 @@ void SkiaRenderEngine::drawLayersInternal(
     SkiaCapture::OffscreenState offscreenCaptureState;
     const LayerSettings* blurCompositionLayer = nullptr;
     if (mBlurFilter) {
-        bool requiresCompositionLayer = false;
         for (const auto& layer : layers) {
             // if the layer doesn't have blur or it is not visible then continue
             if (!layerHasBlur(layer, ctModifiesAlpha)) {
                 continue;
             }
-            const bool advancedMaterial = mBlurFilter->isAdvancedMaterialActive();
-            if (layer.backgroundBlurRadius > 0 &&
-                (layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius() ||
-                 (advancedMaterial && !layer.geometry.roundedCornersRadii.isEmpty()))) {
-                requiresCompositionLayer = true;
-            }
-            for (auto region : layer.blurRegions) {
-                const bool roundedGlass = advancedMaterial &&
-                        (region.cornerRadiusTL > 0.f || region.cornerRadiusTR > 0.f ||
-                         region.cornerRadiusBL > 0.f || region.cornerRadiusBR > 0.f);
-                if (region.isProgressive() ||
-                    region.radius() < mBlurFilter->getMaxCrossFadeRadius() || roundedGlass) {
-                    requiresCompositionLayer = true;
-                }
-            }
-            if (requiresCompositionLayer) {
+            if (blurRequiresSnapshot(layer, *mBlurFilter,
+                                     !layer.geometry.roundedCornersRadii.isEmpty())) {
                 activeSurface = dstSurface->makeSurface(dstSurface->imageInfo());
                 canvas = mCapture->tryOffscreenCapture(activeSurface.get(), &offscreenCaptureState);
                 blurCompositionLayer = &layer;
@@ -978,27 +992,8 @@ void SkiaRenderEngine::drawLayersInternal(
                 // if multiple layers have blur, then we need to take a snapshot now because
                 // only the lowest layer will have blurImage populated earlier
                 if (!blurInput) {
-                    const bool advancedMaterial = mBlurFilter->isAdvancedMaterialActive();
-                    bool requiresCrossFadeWithBlurInput = false;
-                    if (layer.backgroundBlurRadius > 0 &&
-                        (layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius() ||
-                         (advancedMaterial && (!bounds.isRect() || !roundRectClip.isEmpty())))) {
-                        requiresCrossFadeWithBlurInput = true;
-                    }
-                    for (auto region : layer.blurRegions) {
-                        const bool roundedGlass = advancedMaterial &&
-                                (region.cornerRadiusTL > 0.f || region.cornerRadiusTR > 0.f ||
-                                 region.cornerRadiusBL > 0.f || region.cornerRadiusBR > 0.f);
-                        if (region.isProgressive() ||
-                            region.radius() < mBlurFilter->getMaxCrossFadeRadius() ||
-                            roundedGlass) {
-                            requiresCrossFadeWithBlurInput = true;
-                        }
-                    }
-                    if (requiresCrossFadeWithBlurInput) {
-                        // If we require cross fading with the blur input, we need to make sure we
-                        // make a copy of the surface to the image since we will be writing to the
-                        // surface while sampling the blurInput.
+                    if (blurRequiresSnapshot(layer, *mBlurFilter,
+                                             !bounds.isRect() || !roundRectClip.isEmpty())) {
                         blurInput = activeSurface->makeImageSnapshot();
                     } else {
                         blurInput = activeSurface->makeTemporaryImage();
@@ -1020,10 +1015,11 @@ void SkiaRenderEngine::drawLayersInternal(
                 }
 
                 canvas->concat(getSkM44(layer.blurRegionTransform).asM33());
-                for (auto region : layer.blurRegions) {
+                for (const auto& region : layer.blurRegions) {
                     if (region.isProgressive()) {
-                        mBlurFilter->drawProgressiveBlur(context, canvas, getBlurRRect(region),
-                                                        region.radius(), region.alpha, blurInput);
+                        mBlurFilter->drawProgressiveBlur(activeSurface.get(), canvas,
+                                                         getBlurRRect(region), region.radius(),
+                                                         region.alpha, blurInput);
                         continue;
                     }
                     if (cachedBlurs[region.blurRadius] == nullptr) {

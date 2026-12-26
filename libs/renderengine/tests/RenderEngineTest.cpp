@@ -35,6 +35,7 @@
 #include <ui/PixelFormat.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
@@ -1688,6 +1689,64 @@ TEST_P(RenderEngineTest, drawLayers_progressiveBlur_isContinuousAndClipped) {
     invokeDraw(settings, stripes);
     expectBufferColor(Point(60, 40), 0, 0, 0, 255, 1);
     expectBufferColor(Rect(48, 210, 80, 224), 128, 128, 128, 255, 5);
+}
+
+TEST_P(RenderEngineTest, drawLayers_progressiveBlur_rotatedPartialRamp) {
+    if (!GetParam()->apiSupported()) GTEST_SKIP();
+    initializeRenderEngine();
+    if (!mRE->supportsBackgroundBlur()) GTEST_SKIP();
+
+    DisplaySettings settings;
+    settings.outputDataspace = ui::Dataspace::V0_SRGB_LINEAR;
+    settings.physicalDisplay = fullscreenRect();
+    settings.clip = fullscreenRect();
+
+    LayerSettings background;
+    background.geometry.boundaries = fullscreenRect().toFloatRect();
+    ColorSourceVariant::fillColor(background, 0.f, 1.f, 0.f, this);
+    background.alpha = 1.f;
+    auto top = background;
+    top.geometry.boundaries = Rect(DEFAULT_DISPLAY_WIDTH, 128).toFloatRect();
+    ColorSourceVariant::fillColor(top, 1.f, 0.f, 0.f, this);
+
+    // A quarter turn places the sharp end at the right. The large radius keeps the
+    // same source extent even when only a few rows of the ramp are visible.
+    LayerSettings blur;
+    blur.skipContentDraw = true;
+    blur.geometry.boundaries = fullscreenRect().toFloatRect();
+    blur.blurRegionTransform = mat4(mat3(0, 1, 0, -1, 0, 0, 0, 0, 1), vec3(128, 0, 0));
+    blur.blurRegions.push_back({256u | BlurRegion::kProgressive, 0, 0, 0, 0, 1, 0, 0, 256, 128});
+    invokeDraw(settings, {background, top, blur});
+    expectBufferColor(Point(124, 120), 255, 0, 0, 255, 1);
+
+    uint8_t* pixels;
+    ASSERT_EQ(NO_ERROR,
+              mBuffer->getBuffer()->lock(GRALLOC_USAGE_SW_READ_OFTEN,
+                                         reinterpret_cast<void**>(&pixels)));
+    std::array<ubyte4, DEFAULT_DISPLAY_WIDTH> row;
+    for (int x = 0; x < DEFAULT_DISPLAY_WIDTH; ++x) {
+        const auto* p = pixels + 4 * (120 * mBuffer->getBuffer()->getStride() + x);
+        row[x] = ubyte4(p[0], p[1], p[2], p[3]);
+    }
+    mBuffer->getBuffer()->unlock();
+    EXPECT_LT(row[8].r, 165);
+
+    // Each clip removes at least one input. Samples below the layer's bottom edge
+    // still contribute, but the blur must not draw outside the layer.
+    for (const Rect clip :
+         {Rect(0, 120, 32, 121), Rect(54, 120, 74, 121), Rect(92, 120, 128, 121)}) {
+        blur.geometry.boundaries = clip.toFloatRect();
+        invokeDraw(settings, {background, top, blur});
+        expectBufferColor(clip, [&](Point p) { return row[p.x]; }, 1);
+        expectBufferColor(Point(clip.left, 121), 255, 0, 0, 255);
+    }
+
+    // Overlapping regions must both sample the original backdrop. The second,
+    // small-radius ramp should restore the red area even over the strongest blur.
+    blur.geometry.boundaries = fullscreenRect().toFloatRect();
+    blur.blurRegions.push_back({1u | BlurRegion::kProgressive, 0, 0, 0, 0, 1, 0, 0, 256, 128});
+    invokeDraw(settings, {background, top, blur});
+    expectBufferColor(Point(8, 120), 255, 0, 0, 255, 1);
 }
 
 TEST_P(RenderEngineTest, drawLayers_overlayCorners_colorSource) {
