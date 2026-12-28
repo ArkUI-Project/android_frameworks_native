@@ -64,10 +64,15 @@ public:
 
     bool isAdvancedMaterialActive() const;
 
+    // The radius to pass to generate() for the glass style that the user chose.
+    uint32_t getMaterialRadius(uint32_t radius) const;
+
     void drawProgressiveBlur(SkSurface* target, SkCanvas* canvas, const SkRRect& effectRegion,
                              uint32_t radius, float alpha, const sk_sp<SkImage>& input);
 
 private:
+    RuntimeEffectManager& mEffectManager;
+
     // To avoid downscaling artifacts, we interpolate the blurred fbo with the full composited
     // image, up to this radius.
     const float mMaxCrossFadeRadius;
