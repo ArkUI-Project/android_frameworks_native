@@ -1415,6 +1415,11 @@ private:
     State mDrawingState{LayerVector::StateSet::Drawing};
     bool mVisibleRegionsDirty = false;
 
+    // Follower displays that were left out of a composition because their previous frame was still
+    // on its way (follower_display_backpressure), although there was something new for them. They
+    // are brought up to date by one of the next compositions, which is scheduled for that purpose.
+    std::unordered_set<PhysicalDisplayId> mOutdatedFollowers GUARDED_BY(kMainThreadContext);
+
     bool mHdrLayerInfoChanged = false;
 
     struct LayerEvent {
@@ -1512,6 +1517,11 @@ private:
 
     bool mLayerCachingEnabled = false;
     bool mBackpressureGpuComposition = false;
+
+    // For devices with a second internal display on the back, which is on at the same time as the
+    // primary one. The primary display would have to follow the frames of the other one if that got
+    // to be the front internal display while the primary one was off, and kept the role.
+    bool mPrimaryDisplayLeads = false;
 
     LayerTracing mLayerTracing;
     std::optional<TransactionTracing> mTransactionTracing;

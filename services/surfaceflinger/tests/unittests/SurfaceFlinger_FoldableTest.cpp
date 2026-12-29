@@ -100,6 +100,26 @@ TEST_P(FoldableTest, promotesPacesetterOnConcurrentPowerOff) {
     ASSERT_EQ(mFlinger.scheduler()->pacesetterDisplayId(), getInnerDisplayId());
 }
 
+TEST_F(FoldableTest, primaryDisplayTakesTheLeadBackIfConfigured) {
+    SET_FLAG_FOR_TEST(flags::pacesetter_selection, false);
+    mFlinger.mutablePrimaryDisplayLeads() = true;
+
+    mFlinger.setPhysicalDisplayPowerMode(mInnerDisplay, PowerMode::ON);
+    mFlinger.setPhysicalDisplayPowerMode(mOuterDisplay, PowerMode::ON);
+    ASSERT_EQ(mFlinger.scheduler()->pacesetterDisplayId(), getInnerDisplayId());
+
+    // The other display leads while the primary one is off, and no longer than that.
+    mFlinger.setPhysicalDisplayPowerMode(mInnerDisplay, PowerMode::OFF);
+    ASSERT_EQ(mFlinger.scheduler()->pacesetterDisplayId(), getOuterDisplayId());
+    mFlinger.setPhysicalDisplayPowerMode(mInnerDisplay, PowerMode::ON);
+    ASSERT_EQ(mFlinger.scheduler()->pacesetterDisplayId(), getInnerDisplayId());
+
+    // Powering on the other display does not make it the leading one.
+    mFlinger.setPhysicalDisplayPowerMode(mOuterDisplay, PowerMode::OFF);
+    mFlinger.setPhysicalDisplayPowerMode(mOuterDisplay, PowerMode::ON);
+    ASSERT_EQ(mFlinger.scheduler()->pacesetterDisplayId(), getInnerDisplayId());
+}
+
 TEST_P(FoldableTest, doesNotRequestHardwareVsyncIfPoweredOff) {
     SET_FLAG_FOR_TEST(flags::pacesetter_selection, GetParam());
 
