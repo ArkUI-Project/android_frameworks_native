@@ -1018,6 +1018,10 @@ void SkiaRenderEngine::drawLayersInternal(
                                                 blurRect, blurredImage, blurInput);
                 }
 
+                // Null without a blurred background.
+                const sk_sp<SkImage> backdrop = layer.backgroundBlurRadius > 0
+                        ? cachedBlurs[layer.backgroundBlurRadius]
+                        : nullptr;
                 canvas->concat(getSkM44(layer.blurRegionTransform).asM33());
                 for (const auto& region : layer.blurRegions) {
                     if (region.isProgressive()) {
@@ -1037,7 +1041,8 @@ void SkiaRenderEngine::drawLayersInternal(
 
                     mBlurFilter->drawBlurRegion(canvas, getBlurRRect(region), region.blurRadius,
                                                 1.0f, region.alpha, blurRect,
-                                                cachedBlurs[region.blurRadius], blurInput);
+                                                cachedBlurs[region.blurRadius], blurInput,
+                                                backdrop, layer.backgroundBlurScale);
                 }
             }
         }

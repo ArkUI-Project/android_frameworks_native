@@ -54,11 +54,17 @@ public:
      * @param blurRect bounds of the blurredImage translated into canvas coordinates
      * @param blurredImage down-sampled blurred content that was produced by the generate() method
      * @param input original unblurred input that is used to crossfade with the blurredImage
+     * @param backdropImage blurred background of the layer that this region lies on, if there is
+     * one. The edges of the glass then bend that picture. The unblurred input is not what is seen
+     * around the region in that case.
+     * @param backdropScale zoom that the background was drawn with
      */
     void drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
                                 const uint32_t blurRadius, const float zoomScale,
                                 const float blurAlpha, const SkRect& blurRect,
-                                sk_sp<SkImage> blurredImage, sk_sp<SkImage> input);
+                                sk_sp<SkImage> blurredImage, sk_sp<SkImage> input,
+                                const sk_sp<SkImage>& backdropImage = nullptr,
+                                const float backdropScale = 1.0f);
 
     float getMaxCrossFadeRadius() const;
 

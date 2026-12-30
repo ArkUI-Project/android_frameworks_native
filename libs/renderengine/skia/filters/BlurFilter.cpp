@@ -646,7 +646,8 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
                                 const uint32_t blurRadius, const float zoomScale,
                                 const float blurAlpha,
                                 const SkRect& blurRect, sk_sp<SkImage> blurredImage,
-                                sk_sp<SkImage> input) {
+                                sk_sp<SkImage> input, const sk_sp<SkImage>& backdropImage,
+                                const float backdropScale) {
     SFTRACE_CALL();
 
     SkPaint paint;
@@ -679,6 +680,15 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         }
         sharpShader = input->makeShader(SkTileMode::kMirror, SkTileMode::kMirror, linearSampling,
                                         inputMatrix);
+    }
+
+    // What the edges of the glass bend: the picture that is around the region on the screen.
+    sk_sp<SkShader> lensShader = sharpShader;
+    if (backdropImage != nullptr) {
+        auto backdropMatrix =
+                getShaderTransform(canvas, blurRect, kInverseInputScale, backdropScale);
+        lensShader = backdropImage->makeShader(SkTileMode::kMirror, SkTileMode::kMirror,
+                                               linearSampling, &backdropMatrix);
     }
 
     sk_sp<SkShader> baseShader;
@@ -715,7 +725,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
 
             SkRuntimeShaderBuilder glassBuilder(mAdvancedGlassEffect);
             glassBuilder.child("child") = baseShader;
-            glassBuilder.child("sharpChild") = sharpShader ? sharpShader : baseShader;
+            glassBuilder.child("sharpChild") = lensShader ? lensShader : baseShader;
             glassBuilder.uniform("in_origin") = SkV2{rect.left(), rect.top()};
             glassBuilder.uniform("in_size") = SkV2{rect.width(), rect.height()};
             glassBuilder.uniform("in_radii") = SkV4{tl, tr, br, bl};
