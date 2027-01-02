@@ -32,6 +32,7 @@ X(BlurFilter_ProgressiveEffect,                              21)
 X(BlurFilter_ProgressiveCompositeEffect,                     22)
 X(BlurFilter_AdvancedGlassEffect,                            23)
 X(BlurFilter_AdvancedBackdropEffect,                         24)
+X(ContinuousCornerEffect,                                    25)
 
  // IMPORTANT: Do not change the order of existing effects in this list.
  //

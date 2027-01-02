@@ -76,6 +76,7 @@
 #include "ShaderCache.h"
 #include "compat/SkiaGpuContext.h"
 #include "filters/BlurFilter.h"
+#include "filters/ContinuousCorner.h"
 #include "filters/GainmapFactory.h"
 #include "filters/GaussianBlurFilter.h"
 #include "filters/KawaseBlurDualFilter.h"
@@ -1002,8 +1003,11 @@ void SkiaRenderEngine::drawLayersInternal(
 
                 if (layer.backgroundBlurRadius > 0) {
                     SFTRACE_NAME("BackgroundBlur");
-                    auto blurredImage = mBlurFilter->generate(context, layer.backgroundBlurRadius,
-                                                              blurInput, blurRect);
+                    auto blurredImage =
+                            mBlurFilter->generate(context,
+                                                  mBlurFilter->getMaterialRadius(
+                                                          layer.backgroundBlurRadius),
+                                                  blurInput, blurRect);
 
                     cachedBlurs[layer.backgroundBlurRadius] = blurredImage;
 
@@ -1014,6 +1018,10 @@ void SkiaRenderEngine::drawLayersInternal(
                                                 blurRect, blurredImage, blurInput);
                 }
 
+                // Null without a blurred background.
+                const sk_sp<SkImage> backdrop = layer.backgroundBlurRadius > 0
+                        ? cachedBlurs[layer.backgroundBlurRadius]
+                        : nullptr;
                 canvas->concat(getSkM44(layer.blurRegionTransform).asM33());
                 for (const auto& region : layer.blurRegions) {
                     if (region.isProgressive()) {
@@ -1025,13 +1033,16 @@ void SkiaRenderEngine::drawLayersInternal(
                     if (cachedBlurs[region.blurRadius] == nullptr) {
                         SFTRACE_NAME("BlurRegion");
                         cachedBlurs[region.blurRadius] =
-                                mBlurFilter->generate(context, region.blurRadius, blurInput,
-                                                      blurRect);
+                                mBlurFilter->generate(context,
+                                                      mBlurFilter->getMaterialRadius(
+                                                              region.blurRadius),
+                                                      blurInput, blurRect);
                     }
 
                     mBlurFilter->drawBlurRegion(canvas, getBlurRRect(region), region.blurRadius,
                                                 1.0f, region.alpha, blurRect,
-                                                cachedBlurs[region.blurRadius], blurInput);
+                                                cachedBlurs[region.blurRadius], blurInput,
+                                                backdrop, layer.backgroundBlurScale);
                 }
             }
         }
@@ -1324,6 +1335,9 @@ void SkiaRenderEngine::drawLayersInternal(
             paint.setBlendMode(SkBlendMode::kSrc);
         }
 
+        // An A8 buffer turns its alpha around in the color filter, which would do the same to corners.
+        const bool canShadeCorners = !paint.getColorFilter() && !layer.disableBlending;
+
         // An A8 buffer will already have the proper color filter attached to
         // its paint, including the displayColorTransform as needed.
         if (!paint.getColorFilter()) {
@@ -1347,11 +1361,23 @@ void SkiaRenderEngine::drawLayersInternal(
             }
         }
 
-        if (!roundRectClip.isEmpty()) {
+        const SkRRect& cornerShape = roundRectClip.isEmpty() ? bounds : roundRectClip;
+        sk_sp<SkShader> continuousCorners = canShadeCorners
+                ? makeContinuousCornerShader(mRuntimeEffectManager, paint.refShader(), cornerShape,
+                                             canvas->getTotalMatrix())
+                : nullptr;
+        if (!continuousCorners && !roundRectClip.isEmpty()) {
             canvas->clipRRect(roundRectClip, enableAntiAlias);
         }
 
-        if (!bounds.isRect()) {
+        if (continuousCorners) {
+            SkRect visible = bounds.rect();
+            if (visible.intersect(cornerShape.rect())) {
+                paint.setShader(std::move(continuousCorners));
+                paint.setAntiAlias(true);
+                canvas->drawRect(visible, paint);
+            }
+        } else if (!bounds.isRect()) {
             paint.setAntiAlias(true);
             canvas->drawRRect(bounds, paint);
         } else {
