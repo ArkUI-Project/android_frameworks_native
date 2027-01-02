@@ -49,6 +49,10 @@ public:
                                                   const sk_sp<SkImage> blurInput,
                                                   const SkRect& blurRect) const = 0;
 
+    // Produce the shared, color-graded input for all regions with the same radius.
+    sk_sp<SkImage> gradeBackdrop(SkiaGpuContext* context, const sk_sp<SkImage>& blurred,
+                                 uint32_t radius) const;
+
     /**
      * Draw the blurred content (from the generate method) into the canvas.
      * @param canvas is the destination/output for the blur
@@ -57,12 +61,12 @@ public:
      * @param blurAlpha alpha value applied to the effectRegion when the blur is drawn
      * @param blurRect bounds of the blurredImage translated into canvas coordinates
      * @param blurredImage down-sampled blurred content that was produced by the generate() method
-     * @param input original unblurred input that is used to crossfade with the blurredImage
+     * @param input original unblurred input that is for crossfade and glass edge refraction
+     * @param advancedMaterial whether this frame was prepared for glass rendering
      */
-    void drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
-                                const uint32_t blurRadius, const float zoomScale,
-                                const float blurAlpha, const SkRect& blurRect,
-                                sk_sp<SkImage> blurredImage, sk_sp<SkImage> input);
+    void drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion, const uint32_t blurRadius,
+                        const float zoomScale, const float blurAlpha, const SkRect& blurRect,
+                        sk_sp<SkImage> blurredImage, sk_sp<SkImage> input, bool advancedMaterial);
 
     float getMaxCrossFadeRadius() const;
 
@@ -78,6 +82,8 @@ private:
 
     // Optional blend used for crossfade only if mMaxCrossFadeRadius > 0
     const sk_sp<SkRuntimeEffect> mMixEffect;
+    const sk_sp<SkRuntimeEffect> mAdvancedGlassEffect;
+    const sk_sp<SkRuntimeEffect> mAdvancedBackdropEffect;
 };
 
 } // namespace skia

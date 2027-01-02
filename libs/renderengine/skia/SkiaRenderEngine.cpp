@@ -51,6 +51,7 @@
 #include <SkString.h>
 #include <SkSurface.h>
 #include <SkTileMode.h>
+#include <android-base/properties.h>
 #include <android-base/stringprintf.h>
 #include <android/ipcrenderbuffer/RenderBufferHelpers.h>
 #include <common/FlagManager.h>
@@ -831,6 +832,36 @@ static SkRRect getBlurRRect(const BlurRegion& region) {
     return roundedRect;
 }
 
+// A rounded glass edge samples the sharp backdrop while compositing. A temporary image of
+// the destination would alias the render target. Use the same decision for the first blur
+// layer and for any subsequent layers, including cards over a full-screen shade blur.
+static bool requiresBlurSnapshot(const LayerSettings& layer, const BlurFilter& filter,
+                                 bool advancedMaterial) {
+    const float crossFade = filter.getMaxCrossFadeRadius();
+    if (layer.backgroundBlurRadius > 0 &&
+        (layer.backgroundBlurRadius < crossFade ||
+         (advancedMaterial && !layer.geometry.roundedCornersRadii.isEmpty()))) {
+        return true;
+    }
+    for (const auto& region : layer.blurRegions) {
+        if (region.blurRadius < crossFade || (advancedMaterial && !getBlurRRect(region).isRect())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool isAdvancedMaterialEnabled() {
+#if defined(__BIONIC__)
+    // CachedProperty is not thread-safe. Read once per composition with visible blur so
+    // the snapshot and draw decisions stay consistent across a concurrent setting change.
+    static thread_local base::CachedProperty enabled("sys.arkui.advanced_material");
+    return enabled.Get()[0] == '1';
+#else
+    return false;
+#endif
+}
+
 // Arbitrary default margin which should be close enough to zero.
 constexpr float kDefaultMargin = 0.0001f;
 static bool equalsWithinMargin(float expected, float value, float margin = kDefaultMargin) {
@@ -971,29 +1002,21 @@ void SkiaRenderEngine::drawLayersInternal(
     SkCanvas* canvas = dstCanvas;
     SkiaCapture::OffscreenState offscreenCaptureState;
     const LayerSettings* blurCompositionLayer = nullptr;
+    bool advancedMaterial = false;
     if (mBlurFilter) {
-        bool requiresCompositionLayer = false;
         bool hasBlur = false;
         for (const auto& layer : layers) {
             // if the layer doesn't have blur or it is not visible then continue
             if (!layerSamplesBehind(layer, ctModifiesAlpha)) {
                 continue;
             }
-            hasBlur = true;
-            if (layer.postProcessEffect &&
-                layer.postProcessTarget == LayerSettings::SampleTarget::Behind) {
-                requiresCompositionLayer = true;
+            if (!hasBlur) {
+                advancedMaterial = isAdvancedMaterialEnabled();
+                hasBlur = true;
             }
-            if (layer.backgroundBlurRadius > 0 &&
-                layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                requiresCompositionLayer = true;
-            }
-            for (auto region : layer.blurRegions) {
-                if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                    requiresCompositionLayer = true;
-                }
-            }
-            if (requiresCompositionLayer) {
+            if ((layer.postProcessEffect &&
+                 layer.postProcessTarget == LayerSettings::SampleTarget::Behind) ||
+                requiresBlurSnapshot(layer, *mBlurFilter, advancedMaterial)) {
                 activeSurface = dstSurface->makeSurface(dstSurface->imageInfo());
                 canvas = mCapture->tryOffscreenCapture(activeSurface.get(), &offscreenCaptureState);
                 blurCompositionLayer = &layer;
@@ -1117,40 +1140,31 @@ void SkiaRenderEngine::drawLayersInternal(
                 // if multiple layers have blur, then we need to take a snapshot now because
                 // only the lowest layer will have blurImage populated earlier
                 if (!blurInput) {
-                    bool requiresCrossFadeWithBlurInput = false;
-                    if (layer.backgroundBlurRadius > 0 &&
-                        layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                        requiresCrossFadeWithBlurInput = true;
-                    }
-                    for (auto region : layer.blurRegions) {
-                        if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                            requiresCrossFadeWithBlurInput = true;
-                        }
-                    }
-                    if (requiresCrossFadeWithBlurInput) {
-                        // If we require cross fading with the blur input, we need to make sure we
-                        // make a copy of the surface to the image since we will be writing to the
-                        // surface while sampling the blurInput.
+                    if (requiresBlurSnapshot(layer, *mBlurFilter, advancedMaterial)) {
+                        // Refraction and crossfade both read the original during the final draw.
                         blurInput = activeSurface->makeImageSnapshot();
                     } else {
                         blurInput = activeSurface->makeTemporaryImage();
                     }
                 }
 
+                const auto generateBlur = [&](uint32_t radius) {
+                    auto image = mBlurFilter->generateTemporaryImage(context, display, radius,
+                                                                      blurInput, blurRect);
+                    return advancedMaterial ? mBlurFilter->gradeBackdrop(context, image, radius)
+                                            : image;
+                };
                 sk_sp<SkImage> temporaryBlurredImage = nullptr; // Might be reused by blur regions.
                 if (layer.backgroundBlurRadius > 0) {
                     SFTRACE_NAME("BackgroundBlur");
                     // Result is only valid until the next call to generateTemporaryImage (for a
                     // given BlurFilter). Safe to invalidate after all desired drawBlurRegion
                     // invocations have been made for a particular blurred SkImage.
-                    temporaryBlurredImage =
-                            mBlurFilter->generateTemporaryImage(context, display,
-                                                                layer.backgroundBlurRadius,
-                                                                blurInput, blurRect);
+                    temporaryBlurredImage = generateBlur(layer.backgroundBlurRadius);
 
                     mBlurFilter->drawBlurRegion(canvas, bounds, layer.backgroundBlurRadius,
                                                 layer.backgroundBlurScale, 1.0f, blurRect,
-                                                temporaryBlurredImage, blurInput);
+                                                temporaryBlurredImage, blurInput, advancedMaterial);
                 }
 
                 if (layer.blurRegions.size()) {
@@ -1172,13 +1186,13 @@ void SkiaRenderEngine::drawLayersInternal(
                     }
 
                     const auto drawRegion =
-                            [this, canvas, &blurRect,
+                            [this, canvas, advancedMaterial, &blurRect,
                              &blurInput](const sk_sp<SkImage>& temporaryBlurredImage,
                                          const BlurRegion& region) {
                                 mBlurFilter->drawBlurRegion(canvas, getBlurRRect(region),
                                                             region.blurRadius, 1.0f, region.alpha,
                                                             blurRect, temporaryBlurredImage,
-                                                            blurInput);
+                                                            blurInput, advancedMaterial);
                             };
 
                     // Reuse existing temporaryBlurredImage from background blur for any regions
@@ -1196,9 +1210,7 @@ void SkiaRenderEngine::drawLayersInternal(
                     for (const auto& [radius, regions] : regionsPerRadius) {
                         {
                             SFTRACE_NAME("BlurRegion");
-                            temporaryBlurredImage =
-                                    mBlurFilter->generateTemporaryImage(context, display, radius,
-                                                                        blurInput, blurRect);
+                            temporaryBlurredImage = generateBlur(radius);
                         }
                         for (const BlurRegion& region : regions) {
                             drawRegion(temporaryBlurredImage, region);
