@@ -531,6 +531,7 @@ SurfaceFlinger::SurfaceFlinger(Factory& factory) : SurfaceFlinger(factory, SkipI
     mDebugFlashDelay = base::GetUintProperty("debug.sf.showupdates"s, 0u);
 
     mBackpressureGpuComposition = base::GetBoolProperty("debug.sf.enable_gl_backpressure"s, true);
+    mPrimaryDisplayLeads = base::GetBoolProperty("debug.sf.primary_display_leads"s, false);
     ALOGI_IF(mBackpressureGpuComposition, "Enabling backpressure for GPU composition");
 
     property_get("ro.surface_flinger.supports_background_blur", value, "0");
@@ -3157,6 +3158,22 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
             mVisibleRegionsDirty || mDrawingState.colorMatrixChanged;
     refreshArgs.internalDisplayRotationFlags = getFrontInternalDisplayRotationFlags();
 
+    // The visible regions are only computed for the displays of this composition, so a follower that
+    // missed a change needs them once more as soon as it takes part again.
+    if (std::erase_if(mOutdatedFollowers,
+                      [&](PhysicalDisplayId id) { return frameTargeters.contains(id); }) > 0) {
+        refreshArgs.updatingOutputGeometryThisFrame = true;
+        refreshArgs.updatingGeometryThisFrame = true;
+    }
+    for (const auto& [_, display] : displays) {
+        const auto id = asPhysicalDisplayId(display->getDisplayIdVariant());
+        if (id && !frameTargeters.contains(*id) && display->isRefreshable() &&
+            (refreshArgs.updatingGeometryThisFrame ||
+             !display->getCompositionDisplay()->getState().dirtyRegion.isEmpty())) {
+            mOutdatedFollowers.insert(*id);
+        }
+    }
+
     if (CC_UNLIKELY(mDrawingState.colorMatrixChanged)) {
         refreshArgs.colorTransformMatrix = mDrawingState.colorMatrix;
         mDrawingState.colorMatrixChanged = false;
@@ -3423,6 +3440,9 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
 
     if (mCompositionEngine->needsAnotherUpdate()) {
         scheduleCommit(FrameHint::kNone);
+    }
+    if (!mOutdatedFollowers.empty()) {
+        scheduleComposite(FrameHint::kNone);
     }
 
     if (mPowerHintSessionEnabled) {
@@ -6159,7 +6179,12 @@ void SurfaceFlinger::setPhysicalDisplayPowerMode(const sp<DisplayDevice>& displa
         // and `frontInternalDisplay` are the same display, then the
         // `frontInternalDisplay->isPoweredOn()` below is true, such that the front internal display
         // is not detected every time it is powered on.
-        if (isInternalDisplay && (!frontInternalDisplay || !frontInternalDisplay->isPoweredOn())) {
+        //
+        // With mPrimaryDisplayLeads, the primary display also takes the role back while the other
+        // one is still on.
+        if (isInternalDisplay && displayId != mFrontInternalDisplayId &&
+            (!frontInternalDisplay || !frontInternalDisplay->isPoweredOn() ||
+             (mPrimaryDisplayLeads && displayId == getPrimaryDisplayIdLocked()))) {
             onNewFrontInternalDisplay(frontInternalDisplay.get(), *display);
         }
 

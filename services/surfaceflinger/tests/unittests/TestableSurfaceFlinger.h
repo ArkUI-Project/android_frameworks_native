@@ -381,7 +381,8 @@ public:
                                const std::string& uniqueId,
                                compositionengine::DisplayCreationArgsBuilder& builder) {
         ftl::FakeGuard guard(mFlinger->mStateLock);
-        return mFlinger->acquireVirtualDisplay(resolution, format, uniqueId, builder);
+        return mFlinger->acquireVirtualDisplay(resolution, format, uniqueId, builder,
+                                               /*canAllocateHwcDisplayIdForVDS*/ true);
     }
 
     auto destroyVirtualDisplay(const sp<IBinder>& displayToken) {
@@ -670,6 +671,7 @@ public:
     auto& mutableCurrentState() { return mFlinger->mCurrentState; }
     auto& mutableDisplayColorSetting() { return mFlinger->mDisplayColorSetting; }
     auto& mutableDisplays() NO_THREAD_SAFETY_ANALYSIS { return mFlinger->mDisplays; }
+    auto& mutablePrimaryDisplayLeads() { return mFlinger->mPrimaryDisplayLeads; }
     auto& mutablePhysicalDisplays() NO_THREAD_SAFETY_ANALYSIS {
         return mFlinger->mPhysicalDisplays;
     }
